@@ -1,0 +1,8 @@
+node_modules/
+artifacts-manual/
+artifacts/
+cache/
+.env
+coverage/
+coverage.json
+*.log
