@@ -1,159 +1,482 @@
-# MiniAMM — a constant-product AMM/DEX in Solidity
+# MiniAMM
 
-A from-scratch implementation of an automated market maker, built in the
-same shape as Uniswap V2 (Factory / Pair / Router split, LP tokens, 0.3%
-swap fee, flash swaps) but independently written and simplified in a few
-places for clarity. Built as a portfolio project to go deep on DeFi
-mechanics: the constant-product invariant, LP share accounting, multi-hop
-routing, and flash-swap callbacks.
+**A constant-product Automated Market Maker (AMM) built from scratch in Solidity.**
 
-## What's implemented
+MiniAMM is a decentralized exchange implementation inspired by the core mechanics of Uniswap V2. I built this project to understand how decentralized exchanges work at the smart-contract level, from liquidity management and token swaps to pricing mathematics and atomic transaction execution.
 
-- **Factory** — deploys one `Pair` per token combination via `CREATE2`,
-  keeps a registry (`getPair`, `allPairs`).
-- **Pair** — the actual liquidity pool. Holds reserves, mints/burns LP
-  tokens (itself an ERC20), enforces `x * y = k` net of a 0.3% fee on every
-  swap, supports **flash swaps** (borrow tokens, use them, repay + fee, all
-  in one transaction — or the whole tx reverts).
-- **Router** — the contract users actually call. Computes balanced
-  liquidity deposits, walks multi-hop swap paths, and enforces slippage
-  (`amountOutMin` / `amountInMax`) and deadlines.
-- **MiniAMMLibrary** — the router-side math (`getAmountOut`, `getAmountIn`,
-  multi-hop `getAmountsOut`/`getAmountsIn`), as a standalone library so it's
-  easy to unit-test in isolation.
+Rather than building another basic token-swapping contract, I implemented the core components of an AMM protocol: a Factory for pool deployment, Pair contracts for liquidity and swaps, and a Router for user-facing operations.
 
-## Why this is more than a tutorial clone
+The implementation supports LP tokens, a 0.3% swap fee, multi-hop routing, slippage protection, and flash swaps.
 
-- **First-depositor protection**: the first `MINIMUM_LIQUIDITY` (1000) LP
-  shares are permanently locked to a dead address, closing a known
-  griefing vector where an attacker mints a dust amount of liquidity then
-  donates tokens directly to the pair to skew the price-per-share for the
-  next depositor.
-- **Flash swaps with a real repayment test**: `FlashSwapBorrower` borrows
-  tokens, and the test suite proves (a) repayment with the fee works and
-  reserves grow, and (b) an unpaid flash swap reverts the *entire*
-  transaction, not just the repayment step.
-- **A randomized invariant test** (`test/Invariant.random.test.js`): runs
-  200 pseudo-random swaps in both directions with a seeded PRNG and
-  asserts `k` never decreases after any single one — this is the same
-  property a Foundry fuzz/invariant test would check, just implemented by
-  hand in Hardhat/JS (see "Toolchain note" below for why).
-- **Router math tested against multi-hop paths**, not just a single pair —
-  including verifying that two hops cost more than one (two fees stacked).
+## Architecture
 
-## Toolchain note: Hardhat, not Foundry
+I structured the protocol around three main contracts, with a separate library handling the mathematical operations used during swaps.
 
-This project uses **Hardhat + a manually-invoked `solc`** rather than
-Foundry. Practically, `solc` is pulled in as an npm package
-(`node scripts/compile.js`) instead of relying on Hardhat's built-in
-compiler auto-downloader, so the whole project builds in network-restricted
-environments (CI runners with an egress allowlist, sandboxes, etc.) without
-needing to reach `binaries.soliditylang.org`. If you have unrestricted
-network access, you can just as well run `npx hardhat compile` directly —
-both produce equivalent output; `scripts/compile.js` is the one this
-repo's `npm test` depends on.
+```mermaid
+flowchart TB
+    User["User / Liquidity Provider"]
 
-## Project layout
+    subgraph Protocol["MiniAMM Protocol"]
+        Router["Router"]
+        Factory["Factory"]
+        Library["MiniAMMLibrary"]
 
-```
-contracts/
-  Factory.sol             Pair registry + CREATE2 deployment
-  Pair.sol                Core AMM: reserves, mint/burn, swap, flash swaps
-  Router.sol              User-facing entrypoint: liquidity + multi-hop swaps
-  interfaces/              IMiniAMMFactory, IMiniAMMPair, IMiniAMMCallee
-  libraries/
-    Math.sol               Integer sqrt (LP share math) + min()
-    TransferHelper.sol      safeTransfer/safeTransferFrom for non-standard ERC20s
-    MiniAMMLibrary.sol      Router-side quote/getAmountOut/getAmountsOut math
-  test/
-    ERC20Mock.sol           Mintable ERC20 for local testing
-    FlashSwapBorrower.sol   Example flash-swap consumer (borrow -> use -> repay)
-test/
-  Pair.test.js             Core AMM unit tests
-  Router.test.js           Liquidity + swap + slippage/deadline integration tests
-  FlashSwap.test.js         Flash swap success + forced-revert cases
-  Invariant.random.test.js  200-swap randomized invariant check
-  helpers.js                Loads manually-compiled artifacts for ethers
-scripts/
-  compile.js                Manual solc compile (see Toolchain note above)
-  deploy.js                 Deploys Factory + Router to any Hardhat network
+        subgraph Pool["Liquidity Pool"]
+            Pair["Pair Contract"]
+            LP["LP Token (ERC20)"]
+            Reserves["Token Reserves"]
+        end
+
+        Callback["Flash Swap Callback"]
+    end
+
+    subgraph Tokens["ERC20 Tokens"]
+        TokenA["Token A"]
+        TokenB["Token B"]
+    end
+
+    User --> Router
+    Router --> Factory
+    Router --> Library
+    Factory --> Pair
+    Router --> Pair
+
+    Pair --> LP
+    Pair --> Reserves
+
+    Pair <--> TokenA
+    Pair <--> TokenB
+
+    Pair --> Callback
+    Callback --> Pair
 ```
 
-## The core math
+### Factory
 
-**Swap output** (constant product, 0.3% fee):
-```
-amountInWithFee = amountIn * 997
-amountOut = (amountInWithFee * reserveOut) / (reserveIn * 1000 + amountInWithFee)
+I implemented the Factory to handle liquidity pool deployment and discovery.
+
+- Deploys one Pair contract for each token combination.
+- Uses `CREATE2` for deterministic deployment.
+- Maintains a registry of deployed pairs.
+- Exposes `getPair` and `allPairs` for pool discovery.
+
+Keeping deployment and registry management in a separate contract avoids coupling pool creation with swap execution.
+
+### Pair
+
+The Pair contract contains the core AMM logic. Each instance represents a liquidity pool between two ERC20 tokens.
+
+I implemented the Pair contract to handle:
+
+- Token reserve management.
+- LP token minting and burning.
+- Token swaps.
+- Constant-product invariant enforcement.
+- The 0.3% swap fee.
+- Flash swaps through callback execution.
+
+The Pair also implements ERC20 functionality for LP shares, allowing liquidity providers to hold and transfer their ownership of the pool.
+
+### Router
+
+The Router is the user-facing entry point for liquidity and swap operations.
+
+I kept the Router responsible for coordinating operations rather than duplicating the pool's core accounting logic.
+
+It handles:
+
+- Adding and removing liquidity.
+- Calculating balanced liquidity deposits.
+- Executing direct swaps.
+- Routing swaps across multiple pools.
+- Enforcing minimum output and maximum input constraints.
+- Checking transaction deadlines.
+
+The Router uses `MiniAMMLibrary` for pricing calculations and interacts with Pair contracts to execute operations.
+
+### MiniAMMLibrary
+
+I separated the mathematical operations used by the Router into a standalone library.
+
+It provides:
+
+- `getAmountOut`
+- `getAmountIn`
+- `getAmountsOut`
+- `getAmountsIn`
+
+This separation keeps pricing calculations independent from transaction execution and makes the math easier to test in isolation.
+
+---
+
+## Core AMM Mechanics
+
+### Constant-Product Invariant
+
+The protocol follows the constant-product market-making model:
+
+\[
+x \times y = k
+\]
+
+Where:
+
+- \(x\) represents the reserve of token A.
+- \(y\) represents the reserve of token B.
+- \(k\) represents the constant-product invariant.
+
+When a swap takes place, the reserve ratio changes and determines the execution price.
+
+I enforce the invariant inside the Pair contract so that the product of the adjusted reserves cannot decrease after a swap.
+
+### Swap Pricing
+
+Every swap applies a 0.3% fee.
+
+The output amount is calculated using:
+
+```solidity
+amountInWithFee = amountIn * 997;
+
+amountOut =
+    (amountInWithFee * reserveOut) /
+    (reserveIn * 1000 + amountInWithFee);
 ```
 
-**Invariant check** (inside `Pair.swap`, done in integers, no floating point):
-```
-balance0Adjusted = balance0 * 1000 - amount0In * 3
-balance1Adjusted = balance1 * 1000 - amount1In * 3
-require(balance0Adjusted * balance1Adjusted >= reserve0 * reserve1 * 1000**2)
-```
-This is what actually enforces the fee: the post-trade product must be at
-least the pre-trade product scaled by `1000²`, which only holds if ~0.3%
-of the input was left behind in the pool.
+The fee remains in the liquidity pool and contributes to the value held by liquidity providers.
 
-**LP shares on first deposit:**
-```
-liquidity = sqrt(amount0 * amount1) - MINIMUM_LIQUIDITY
-```
-Geometric mean, so a lopsided first deposit doesn't let the depositor claim
-more than their fair share; `MINIMUM_LIQUIDITY` is burned to a dead address
-forever (see "first-depositor protection" above).
+### Invariant Enforcement
 
-## Running it
+Rather than relying only on the Router's calculated output, I verify the adjusted token balances directly inside `Pair.swap()`.
 
-Requires Node.js. No Foundry, no external RPC needed — everything runs
-against Hardhat's in-memory network.
+```solidity
+balance0Adjusted = balance0 * 1000 - amount0In * 3;
+balance1Adjusted = balance1 * 1000 - amount1In * 3;
+
+require(
+    balance0Adjusted * balance1Adjusted >=
+    reserve0 * reserve1 * 1000**2
+);
+```
+
+This check enforces the constant-product invariant while accounting for the swap fee.
+
+All calculations use Solidity integer arithmetic, avoiding floating-point precision issues.
+
+---
+
+## Liquidity Management
+
+Liquidity providers deposit both tokens into a pool and receive LP tokens representing their proportional ownership.
+
+### Initial Liquidity
+
+For the first liquidity deposit, I calculate the initial LP share using the geometric mean of the deposited amounts:
+
+\[
+L = \sqrt{amount_0 \times amount_1}
+\]
+
+The protocol permanently locks the first `MINIMUM_LIQUIDITY` shares (1000) at a dead address.
+
+The liquidity minted to the initial depositor is:
+
+\[
+L_{user} = \sqrt{amount_0 \times amount_1} - 1000
+\]
+
+This provides first-depositor protection against a known manipulation involving extremely small initial deposits followed by direct token donations to the pool.
+
+### Adding and Removing Liquidity
+
+For subsequent deposits, the Router calculates the appropriate token amounts using the existing pool reserves.
+
+When liquidity is removed, the Pair burns the corresponding LP tokens and transfers the provider's proportional share of the underlying reserves.
+
+### LP Token Accounting
+
+I implemented LP tokens directly within the Pair contract as ERC20 tokens.
+
+They represent proportional ownership of the liquidity pool and allow liquidity providers to manage their positions independently of the underlying assets.
+
+---
+
+## Swap Execution
+
+MiniAMM supports direct swaps as well as multi-hop routing across multiple liquidity pools.
+
+### Direct Swaps
+
+A direct swap exchanges one token for another through a single Pair contract.
+
+The Router calculates the expected output using the pool reserves and the 0.3% fee before executing the swap.
+
+### Multi-Hop Swaps
+
+I implemented multi-hop routing so users can exchange tokens through intermediate liquidity pools.
+
+For example:
+
+```text
+Token A → Token B → Token C
+```
+
+Each hop uses the output of the previous pool as its input.
+
+The pricing library calculates the amounts across the complete path before execution. Since every hop applies its own 0.3% fee, the total cost accounts for cumulative trading fees.
+
+### Slippage Protection
+
+The Router enforces transaction-level protections:
+
+| Parameter | Purpose |
+|---|---|
+| `amountOutMin` | Minimum acceptable output amount |
+| `amountInMax` | Maximum acceptable input amount |
+| `deadline` | Latest timestamp at which a transaction can execute |
+
+These checks protect users from unfavourable execution caused by reserve changes or delayed transactions.
+
+---
+
+## Flash Swaps
+
+I implemented flash swaps to support borrowing tokens from a liquidity pool and using them within the same transaction.
+
+The borrower must return the borrowed tokens along with the applicable fee before the transaction completes.
+
+The execution flow is:
+
+```text
+User
+  |
+  v
+Pair.swap()
+  |
+  v
+Tokens transferred to borrower
+  |
+  v
+FlashSwap callback
+  |
+  v
+Borrower uses the tokens
+  |
+  v
+Tokens + fee returned
+  |
+  v
+Invariant verification
+  |
+  v
+Transaction completes
+```
+
+The Pair contract verifies the final balances after the callback.
+
+If the borrower does not return the required amount, the invariant check fails and the entire transaction reverts.
+
+I also implemented a `FlashSwapBorrower` contract to demonstrate and test this behaviour.
+
+---
+
+## Testing and Validation
+
+I focused testing on both individual contract behaviour and interactions between protocol components.
+
+The project uses Hardhat with JavaScript-based tests.
+
+### Pair Tests
+
+These tests cover the core liquidity pool functionality:
+
+- Liquidity minting and burning.
+- Reserve updates.
+- Swap execution.
+- Fee accounting.
+- Constant-product invariant enforcement.
+
+### Router Tests
+
+I test the Router's liquidity and swap operations, including:
+
+- Adding and removing liquidity.
+- Direct swaps.
+- Multi-hop swaps.
+- Slippage protection.
+- Transaction deadline enforcement.
+
+### Flash Swap Tests
+
+The flash swap tests verify both successful and unsuccessful execution.
+
+They check that:
+
+- Borrowing and repaying with the applicable fee succeeds.
+- Pool reserves reflect the completed transaction.
+- An unpaid flash swap reverts the entire transaction.
+
+### Randomized Invariant Testing
+
+One important part of the test suite is `test/Invariant.random.test.js`.
+
+I implemented a seeded pseudo-random test that executes 200 swaps in both directions and checks the constant-product invariant after every swap.
+
+The test verifies that \(k\) never decreases after an individual swap.
+
+Using a seeded random generator makes the test repeatable while still exercising different input amounts and swap directions.
+
+### Mathematical Validation
+
+I test the Router's pricing library independently and against multi-hop swap paths.
+
+The tests also verify that multiple hops incur cumulative fees compared with a direct swap.
+
+---
+
+## Performance and Gas Reporting
+
+I included gas reporting in the test workflow to observe the execution costs of important smart-contract operations.
+
+This provides visibility into the gas required for:
+
+- Pool deployment.
+- Liquidity provision.
+- Liquidity removal.
+- Token swaps.
+- Flash swaps.
+
+---
+
+## Technology Stack
+
+| Technology | Purpose |
+|---|---|
+| Solidity | Smart contract development |
+| Hardhat | Development environment and testing |
+| JavaScript | Test implementation and deployment scripts |
+| solc | Solidity compilation |
+| ethers.js | Contract interaction |
+| Node.js | Project runtime |
+| npm | Dependency management |
+
+---
+
+## Project Structure
+
+```text
+MiniAMM/
+│
+├── contracts/
+│   ├── Factory.sol
+│   ├── Pair.sol
+│   ├── Router.sol
+│   │
+│   ├── interfaces/
+│   │   ├── IMiniAMMFactory.sol
+│   │   ├── IMiniAMMPair.sol
+│   │   └── IMiniAMMCallee.sol
+│   │
+│   ├── libraries/
+│   │   ├── Math.sol
+│   │   ├── TransferHelper.sol
+│   │   └── MiniAMMLibrary.sol
+│   │
+│   └── test/
+│       ├── ERC20Mock.sol
+│       └── FlashSwapBorrower.sol
+│
+├── test/
+│   ├── Pair.test.js
+│   ├── Router.test.js
+│   ├── FlashSwap.test.js
+│   ├── Invariant.random.test.js
+│   └── helpers.js
+│
+├── scripts/
+│   ├── compile.js
+│   └── deploy.js
+│
+└── README.md
+```
+
+---
+
+## Running the Project
+
+### Prerequisites
+
+- Node.js
+- npm
+
+The project runs against Hardhat's local in-memory network, so no external RPC connection or Foundry installation is required for local development and testing.
+
+### Installation
+
+Clone the repository and install dependencies:
 
 ```bash
+git clone <repository-url>
+
+cd MiniAMM
+
 npm install
-npm run compile   # compiles contracts/ into artifacts-manual/*.json
-npm test          # runs the full test suite (16 tests) + a gas report
-npm run deploy:local   # deploys Factory + Router to the local Hardhat network
 ```
 
-## Known simplifications (and why)
+### Compile Contracts
 
-These are deliberate scope decisions for a portfolio project, documented
-rather than hidden:
+```bash
+npm run compile
+```
 
-- **No TWAP price oracle.** Real Uniswap V2 accumulates
-  `price0CumulativeLast`/`price1CumulativeLast` every block for external
-  price oracles. Omitted here to keep `Pair.sol` focused on the swap/mint/
-  burn mechanics that are the point of this project; it's the natural next
-  addition if you want to build an oracle-consuming contract on top.
-- **Router looks up pairs via `factory.getPair()`** instead of predicting
-  `CREATE2` addresses off-chain from a hardcoded init-code hash. The
-  hardcoded-hash trick saves one external call per lookup but is a classic
-  footgun — if `Pair`'s bytecode changes even slightly, the hash goes stale
-  and the router silently resolves the wrong address. Correctness over a
-  small gas saving.
-- **No protocol fee switch** (`feeTo` in real Uniswap V2). All 0.3% goes to
-  LPs; adding a protocol-fee cut is a small, well-contained extension.
-- **`double`-free by construction** — Solidity has no floating point, so
-  this is more "worth stating" than "a tradeoff": all math above is exact
-  integer arithmetic, which is why the ordering of `* 1000` before `/` in
-  the invariant check matters (division truncates).
+I use a manually invoked Solidity compiler through `scripts/compile.js`. It generates contract artifacts in `artifacts-manual/`.
 
-## Possible extensions
+The compiler is installed through npm, avoiding dependence on Hardhat's compiler auto-downloader.
 
-- TWAP price oracle (`price0CumulativeLast`, `price1CumulativeLast`)
-- Protocol fee switch (`feeTo`, mimicking Uniswap V2's `1/6`-of-fee split)
-- Permit-style approvals (EIP-2612) on the LP token to skip a separate
-  `approve` transaction before `removeLiquidity`
-- A subgraph or simple indexer over `Sync`/`Swap`/`Mint`/`Burn` events for
-  a frontend price chart
-- Foundry-based fuzz/invariant tests if/when Foundry is available, as a
-  complement to (not replacement for) the existing Hardhat suite
+### Run Tests
 
-## Credits
+```bash
+npm test
+```
 
-The constant-product AMM design (`x*y=k`, LP tokens, 0.3% fee, flash
-swaps) follows the publicly documented mechanics popularized by Uniswap
-V2. All Solidity in this repository is an original implementation written
-for this project, not copied from Uniswap's source.
+This runs the contract test suite and generates a gas report.
+
+### Local Deployment
+
+```bash
+npm run deploy:local
+```
+
+This deploys the Factory and Router to the local Hardhat network.
+
+---
+
+## Engineering Decisions
+
+**Separation of responsibilities**
+
+I kept Factory, Pair, Router, and the mathematical library separate so that deployment, pool accounting, routing, and pricing calculations each have a clear responsibility.
+
+**Integer-based pricing**
+
+All AMM calculations use integer arithmetic. This avoids floating-point precision issues and keeps invariant enforcement consistent with Solidity's execution model.
+
+**Deterministic pool deployment**
+
+I used `CREATE2` for Pair deployment and maintained a central registry in the Factory for pool discovery.
+
+**Invariant enforcement inside the Pair**
+
+The Pair contract verifies adjusted token balances after swaps instead of relying only on calculations performed by the Router. This keeps the invariant check at the contract responsible for holding the reserves.
+
+**Repeatable randomized testing**
+
+I added seeded randomized invariant testing to exercise different swap amounts and directions while keeping test results reproducible.
+
+**Independent implementation**
+
+I used the publicly documented mechanics of Uniswap V2 as a design reference, but wrote the Solidity contracts in this repository independently.
+
+---
+
+**MiniAMM — Built from scratch to understand the mechanics behind decentralized exchanges, liquidity pools, and automated market making.**
